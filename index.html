@@ -69,6 +69,18 @@
   #intro-bar.on { opacity: 1; }
   #intro-bar i { display: block; width: 0%; height: 100%; background: #ff8cc0; background: linear-gradient(90deg, #ff5fa6, #ffd9ea); transition: width .25s linear; -webkit-transition: width .25s linear; }
   .nojs-note { font-weight: 600; color: rgba(255, 255, 255, .6); }
+  /* background music on/off button (kept above the intro overlay) */
+  #snd { position: absolute; z-index: 30; top: calc(env(safe-area-inset-top, 0px) + 12px); right: calc(env(safe-area-inset-right, 0px) + 12px);
+    width: 42px; height: 42px; padding: 0; margin: 0; border-radius: 50%; border: 1px solid rgba(255, 255, 255, .2); background: rgba(14, 6, 11, .5);
+    color: #ffe2ee; display: none; -webkit-box-align: center; -webkit-align-items: center; align-items: center; -webkit-box-pack: center; -webkit-justify-content: center; justify-content: center;
+    cursor: pointer; -webkit-tap-highlight-color: transparent; touch-action: manipulation; -webkit-appearance: none; appearance: none; outline: none;
+    -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+  #snd.on { display: -webkit-box; display: -webkit-flex; display: flex; }
+  #snd svg { width: 22px; height: 22px; display: block; pointer-events: none; }
+  #snd .off { display: none; }
+  #snd.muted .on { display: none; }
+  #snd.muted .off { display: block; }
+  #snd.muted { color: rgba(255, 226, 238, .6); }
 </style>
 <script>
 /* early error trap: any script error becomes visible on screen instead of a silent black page */
@@ -114,6 +126,10 @@
   </div>
 </div>
 <div id="err"></div>
+<button id="snd" type="button" aria-label="sesi kapat" title="sesi aç / kapat">
+  <svg class="on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><path d="M16.2 8.6a4.8 4.8 0 0 1 0 6.8"/><path d="M18.9 6a8.6 8.6 0 0 1 0 12"/></svg>
+  <svg class="off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><path d="M16.5 9.5l5 5"/><path d="M21.5 9.5l-5 5"/></svg>
+</button>
 <div id="safe-probe"></div>
 <script>
 /* ================= constants & utilities ================= */
@@ -1943,6 +1959,11 @@ Object.assign(Painter.prototype, {
   let buildStarted = false, sceneReady = false, wantStart = false, rafStarted = false, inputBound = false;
   let buildProgress = 0;
 
+  /* background music */
+  const MUSIC_SRC = 'muzik.mp3';     // lives next to index.html in the repo
+  const MUSIC_VOL = 0.72;            // comfortable level, quietly faded in
+  let music = null, musicMuted = false, musicFailed = false, musicFaded = false, musicFadeTimer = 0, musicUnlockBound = false, sndBtn = null;
+
   const S = { seconds: 0, paused: false, dirty: true, hidden: false, lastDraw: 0, playing: false, phase: 'intro' };
 
   function showError(err) {
@@ -2073,6 +2094,103 @@ Object.assign(Painter.prototype, {
     try { drawIntroMosaic(); } catch (e) { if (window.console && console.warn) console.warn(e); }
   }
 
+  /* ---------- background music: tries to start the moment the intro opens; if the browser's
+     autoplay policy blocks it (always the case on iPhone Safari), the first touch / click / key
+     anywhere starts it. A small button in the corner mutes / unmutes. ---------- */
+  function setSndUi(state) {
+    if (!sndBtn) return;
+    if (state === 'hidden') { sndBtn.className = ''; return; }
+    sndBtn.className = 'on' + (state === 'muted' ? ' muted' : '');
+    sndBtn.setAttribute('aria-label', state === 'muted' ? 'sesi aç' : 'sesi kapat');
+  }
+  function fadeMusic(to, ms) {
+    if (!music) return;
+    if (musicFadeTimer) { clearInterval(musicFadeTimer); musicFadeTimer = 0; }
+    const from = music.volume, t0 = Date.now();
+    if (ms <= 0) { try { music.volume = to; } catch (e) {} return; }
+    musicFadeTimer = setInterval(function () {
+      const k = Math.min(1, (Date.now() - t0) / ms);
+      try { music.volume = Math.max(0, Math.min(1, from + (to - from) * k)); } catch (e) {}
+      if (k >= 1) { clearInterval(musicFadeTimer); musicFadeTimer = 0; }
+    }, 40);
+  }
+  function showPlayingSnd() {
+    if (!sndBtn || musicFailed) return;
+    setSndUi(musicMuted ? 'muted' : 'playing');
+  }
+  function bindMusicUnlock() {
+    if (musicUnlockBound || !music || musicFailed) return;
+    musicUnlockBound = true;
+    const unlock = function () {
+      musicUnlockBound = false;
+      document.removeEventListener('touchend', unlock, true);
+      document.removeEventListener('click', unlock, true);
+      document.removeEventListener('pointerup', unlock, true);
+      document.removeEventListener('keydown', unlock, true);
+      tryMusic();
+    };
+    document.addEventListener('touchend', unlock, true);
+    document.addEventListener('click', unlock, true);
+    document.addEventListener('pointerup', unlock, true);
+    document.addEventListener('keydown', unlock, true);
+  }
+  function tryMusic() {
+    if (!music || musicFailed || musicMuted) return;
+    let p = null;
+    try { p = music.play(); } catch (e) { return; }
+    if (p && typeof p.then === 'function') {
+      p.then(function () {
+        musicUnlockBound = false;
+        showPlayingSnd();
+      }).catch(function () {
+        // autoplay was blocked: arm the first-gesture listeners
+        if (music && !musicMuted && music.paused) bindMusicUnlock();
+      });
+    } else {
+      showPlayingSnd();
+    }
+  }
+  function toggleMusic() {
+    if (!music || musicFailed) return;
+    if (!musicMuted) {
+      musicMuted = true;
+      try { music.pause(); } catch (e) {}
+      setSndUi('muted');
+    } else {
+      musicMuted = false;
+      setSndUi('playing');
+      tryMusic();
+    }
+  }
+  function initMusic() {
+    sndBtn = document.getElementById('snd');
+    if (sndBtn) {
+      sndBtn.addEventListener('click', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        toggleMusic();
+      });
+    }
+    if (typeof window.Audio !== 'function') return;
+    try {
+      music = new window.Audio();
+      music.loop = true;
+      music.preload = 'auto';
+      music.setAttribute('playsinline', '');
+      music.setAttribute('webkit-playsinline', '');
+      try { music.volume = 0; } catch (e) {}
+      music.addEventListener('error', function () { musicFailed = true; setSndUi('hidden'); });
+      music.addEventListener('playing', function () {
+        if (!musicFaded) { musicFaded = true; fadeMusic(MUSIC_VOL, 1800); }
+        else { try { if (music.volume < MUSIC_VOL - 0.01) fadeMusic(MUSIC_VOL, 600); } catch (e) {} }
+        showPlayingSnd();
+      });
+      music.src = MUSIC_SRC;
+      try { music.load(); } catch (e) {}
+    } catch (e) { music = null; return; }
+    // intro opens -> try right away; blocked autoplay falls back to the first user gesture
+    tryMusic();
+  }
+
   /* ---------- intro screen: message -> tap -> flowers ---------- */
   function initIntro() {
     introEl = document.getElementById('intro');
@@ -2116,6 +2234,7 @@ Object.assign(Painter.prototype, {
     const now = Date.now();
     if (now - lastIntroTap < 450) return;
     lastIntroTap = now;
+    tryMusic();
     handleIntroTap();
   }
 
@@ -2156,6 +2275,7 @@ Object.assign(Painter.prototype, {
     if (introStarted || !sceneReady) return;
     introStarted = true;
     wantStart = false;
+    tryMusic();
     window.__lilyStarted = true;
     S.phase = 'show';
     S.seconds = 0; S.paused = false; S.hidden = false; S.dirty = true;
@@ -2300,6 +2420,8 @@ Object.assign(Painter.prototype, {
     hideHint();
   }
   function onTap(now) {
+    // a tap after a phone call / app switch resumes the music too
+    if (music && !musicMuted && !musicFailed && music.paused) tryMusic();
     if (pendingTap) {
       clearTimeout(pendingTap);
       pendingTap = 0;
@@ -2390,6 +2512,7 @@ Object.assign(Painter.prototype, {
   function boot() {
     advRatio = measureAdvance();
     initIntro();
+    initMusic();
     // keep the backdrop / layout in sync with rotation and window changes even while the intro shows
     window.addEventListener('resize', onResize);
     window.addEventListener('orientationchange', onResize);
@@ -2415,9 +2538,11 @@ Object.assign(Painter.prototype, {
                winW: window.innerWidth, winH: window.innerHeight, dpr: window.devicePixelRatio, detail: scene ? scene.detail : 0, seconds: S.seconds, paused: S.paused,
                dots: scene && scene.intro ? scene.intro.dots : 0, advRatio: advRatio,
                mobile: MOBILE, phase: S.phase, introReady: introReady, sceneReady: sceneReady, buildProgress: buildProgress,
-               sceneTotal: scene ? scene.total : 0, chunks: scene ? scene.nChunks : 0 };
+               sceneTotal: scene ? scene.total : 0, chunks: scene ? scene.nChunks : 0,
+               music: music ? { src: MUSIC_SRC, paused: music.paused, muted: musicMuted, failed: musicFailed, t: Math.round(music.currentTime * 100) / 100, vol: Math.round(music.volume * 100) / 100, btn: sndBtn ? sndBtn.className : '' } : null };
     },
     state: S,
+    toggleMusic: toggleMusic,
     get scene() { return scene; },
     get painter() { return painter; },
   };
